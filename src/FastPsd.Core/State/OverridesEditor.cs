@@ -59,6 +59,53 @@ public static class OverridesEditor
         return o;
     }
 
+    /// <summary>
+    /// layer と同じフォルダの表示中の要素を、まとめて1つ上（up）または下にずらした新しい差分を返す。
+    /// 表示中の要素がない、またはすでに端にあってずらせないときは null（循環しない。YMM4 標準の PSD 立ち絵と同じ）。
+    /// 「!」ルールの要素と反転用の要素は飛ばす。「*」ルールの要素は「*」どうし、それ以外の要素はそれ以外どうしでずらす。
+    /// </summary>
+    public static LayerOverrides? Shift(LayerOverrides current, PsdFile psd, PsdLayer layer, bool up, RuleOptions rules, ICollection<string> sliderGroups,
+        IReadOnlySet<int> flipCounterparts, bool[] visible)
+    {
+        string parentKey = layer.Parent?.Key ?? "";
+        bool slider = sliderGroups.Contains(parentKey);
+        bool IsAsterisk(PsdLayer s) => !slider && rules.Asterisk && s.Name.StartsWith('*');
+        bool asterisk = IsAsterisk(layer);
+        var siblings = layer.Parent?.Children ?? psd.Roots;
+        var items = siblings.Where(s => !flipCounterparts.Contains(s.Index) && !(rules.Exclamation && s.Name.StartsWith('!')) && IsAsterisk(s) == asterisk).ToList();
+        int step = up ? -1 : 1;
+
+        if (slider || asterisk)
+        {
+            // 1つだけ表示するグループは、選択を隣に移す
+            int now = items.FindIndex(s => visible[s.Index]);
+            int next = now + step;
+            if (now < 0 || next < 0 || next >= items.Count) return null;
+            var selected = SetVisible(current, psd, items[next], true, rules, sliderGroups);
+            // SetVisible は同じフォルダの差分をすべて消すので、「*」以外の要素の分は元に戻す
+            if (asterisk)
+                foreach (var s in siblings)
+                    if (!IsAsterisk(s) && current.Visible.TryGetValue(s.Key, out var v)) selected.Visible[s.Key] = v;
+            return selected;
+        }
+
+        if (!items.Any(s => visible[s.Index]) || visible[items[up ? 0 : ^1].Index]) return null;
+        var o = current.Clone();
+        // 残っている選択は表示の指定より優先されるので、ずらす要素のものは外して表示の指定に置き換える
+        if (o.Select.TryGetValue(parentKey, out var sel) && items.Find(s => s.Key == sel) is { } old)
+        {
+            o.Select.Remove(parentKey);
+            o.Visible[sel] = visible[old.Index];
+        }
+        for (int i = 0; i < items.Count; i++)
+        {
+            int from = i - step;
+            bool v = from >= 0 && from < items.Count && visible[items[from].Index];
+            if (v != visible[items[i].Index]) o.Visible[items[i].Key] = v;
+        }
+        return o;
+    }
+
     /// <summary>スライダーで番号を選んだときの新しい差分（0 = グループ内の一番上の要素）</summary>
     public static LayerOverrides SelectIndex(LayerOverrides current, PsdFile psd, string groupKey, int index)
     {

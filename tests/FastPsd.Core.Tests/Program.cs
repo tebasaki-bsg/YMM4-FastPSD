@@ -363,6 +363,48 @@ using (var psd = PsdFile.Open(rulesPath))
         Check(!Own(solo6, "!輪郭", noBang), "「!」ルールがオフなら「!」の要素もオフ");
     }
 
+    Console.WriteLine("[表示中の要素を上下にずらす]");
+    {
+        var noFlip = new HashSet<int>();
+        VisibilityState St(LayerOverrides o, RuleOptions rules, SettingSet? set) =>
+            StateResolver.Resolve(new StateInput { Psd = psd, Rules = rules, Settings = set, Overrides = [o] });
+        LayerOverrides? Shift(LayerOverrides cur, string key, bool up, RuleOptions? rules = null, SettingSet? set = null) =>
+            OverridesEditor.Shift(cur, psd, psd.ByKey[key], up, rules ?? new RuleOptions(), set?.SliderGroups ?? [], noFlip, St(cur, rules ?? new RuleOptions(), set).Visible);
+        string Pattern(LayerOverrides o, string group, RuleOptions? rules = null, SettingSet? set = null) =>
+            string.Concat((group.Length == 0 ? psd.Roots : psd.ByKey[group].Children).Select(l => St(o, rules ?? new RuleOptions(), set).Visible[l.Index] ? '1' : '0'));
+
+        var arm = new LayerOverrides();
+        arm.Visible["腕/腕0"] = true; arm.Visible["腕/腕1"] = true; arm.Visible["腕/腕2"] = false;
+        var down = Shift(arm, "腕/腕2", false)!;
+        Check(Pattern(arm, "腕") == "110" && Pattern(down, "腕") == "011", "複数の要素をまとめて下にずらす");
+        Check(Shift(down, "腕/腕0", false) == null, "一番下が表示中なら、それより下にはずらさない");
+        Check(Pattern(Shift(down, "腕/腕0", true)!, "腕") == "110", "上にずらすと元に戻る");
+        Check(Shift(arm, "腕/腕0", true) == null, "一番上が表示中なら、それより上にはずらさない");
+        var hidden = new LayerOverrides();
+        foreach (var c in psd.ByKey["腕"].Children) hidden.Visible[c.Key] = false;
+        Check(Shift(hidden, "腕/腕0", false) == null, "表示中の要素がなければ何もしない");
+
+        var sl = new SettingSet { SliderGroups = ["腕"] };
+        var pick = OverridesEditor.SelectIndex(new LayerOverrides(), psd, "腕", 0);
+        var slid = Shift(pick, "腕/腕0", false, set: sl)!;
+        Check(slid.Select["腕"] == "腕/腕1" && Pattern(slid, "腕", set: sl) == "010", "スライダー化したフォルダでは、選択を隣に移す");
+        Check(Pattern(Shift(pick, "腕/腕0", false)!, "腕") == string.Concat("0", Pattern(pick, "腕").AsSpan(0, 2)), "スライダー化を解除したあとに残った選択があっても、ずらせる");
+
+        var eyes = psd.ByKey["目"].Children.Where(c => c.Name.StartsWith('*')).ToList();
+        var eye0 = OverridesEditor.SetVisible(new LayerOverrides(), psd, eyes[0], true, new RuleOptions(), none);
+        var eye1 = Shift(eye0, eyes[0].Key, false)!;
+        Check(eye1.Select["目"] == eyes[1].Key && Shift(eye0, eyes[0].Key, true) == null, "「*」のグループでは、選択を隣に移す");
+
+        var root = new LayerOverrides();
+        foreach (var r in psd.Roots.Where(r => !r.Name.StartsWith('!') && !r.Name.StartsWith('*'))) root.Visible[r.Key] = false;
+        var free = psd.Roots.Where(r => !r.Name.StartsWith('!') && !r.Name.StartsWith('*')).ToList();
+        root.Visible[free[0].Key] = true;
+        var moved = Shift(root, free[0].Key, false)!;
+        var after = St(moved, new RuleOptions(), null).Visible;
+        Check(free.Select((r, i) => after[r.Index] == (i == 1)).All(x => x)
+            && psd.Roots.Where(r => r.Name.StartsWith('!')).All(r => after[r.Index]), "「!」の要素は飛ばし、表示のまま");
+    }
+
     Console.WriteLine("[サムネイル]");
     var big = psd.All.First(l => l.HasPixels);
     var px = psd.DecodeBgra(big);

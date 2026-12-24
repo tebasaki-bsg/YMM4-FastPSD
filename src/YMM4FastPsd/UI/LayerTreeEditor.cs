@@ -59,7 +59,7 @@ internal sealed class LayerTreeEditor : UserControl, IPropertyEditorControl
         var (presetLabelHost, presetLabel) = ItemLabel("プリセット", null);
         presetRow.Children.Add(presetLabelHost);
         UnderlineWhileHover(presetRow, presetLabel);
-        var buttons = new StackPanel { Orientation = Orientation.Horizontal };
+        var buttons = new WrapPanel(); // 2行目にも入りきらないボタンは、さらに下の行に折り返す
         buttons.Children.Add(SmallButton("保存", "現在の状態に名前を付けて、プリセットとして保存します", SavePreset));
         buttons.Children.Add(SmallButton("名前変更", "選んでいるプリセットの名前を変えます", RenamePreset));
         buttons.Children.Add(SmallButton("削除", "選んでいるプリセットを削除します", DeletePreset));
@@ -80,19 +80,18 @@ internal sealed class LayerTreeEditor : UserControl, IPropertyEditorControl
         presetRow.Children.Add(_presetBox);
         void LayoutPresetRow()
         {
-            buttons.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
-            bool wide = presetRow.ActualWidth >= _labelWidth + PresetBoxMinWidth + buttons.DesiredSize.Width;
+            var items = buttons.Children.OfType<Button>().ToList();
+            bool wide = presetRow.ActualWidth >= _labelWidth + PresetBoxMinWidth + items.Sum(b => b.DesiredSize.Width);
+            foreach (var b in items) b.Margin = new Thickness(4, wide ? 0 : 4, 0, 0);
             if (wide)
             {
                 Grid.SetRow(buttons, 0); Grid.SetColumn(buttons, 2); Grid.SetColumnSpan(buttons, 1);
                 buttons.HorizontalAlignment = HorizontalAlignment.Stretch;
-                buttons.Margin = new Thickness(0);
             }
             else
             {
                 Grid.SetRow(buttons, 1); Grid.SetColumn(buttons, 1); Grid.SetColumnSpan(buttons, 2);
                 buttons.HorizontalAlignment = HorizontalAlignment.Right;
-                buttons.Margin = new Thickness(0, 4, 0, 0);
             }
         }
         presetRow.SizeChanged += (_, _) => LayoutPresetRow();
@@ -123,7 +122,7 @@ internal sealed class LayerTreeEditor : UserControl, IPropertyEditorControl
         layerRow.ColumnDefinitions.Add(_layerLabelColumn);
         layerRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         var (layerLabelHost, layerLabel) = ItemLabel("レイヤー",
-            "レイヤーの表示・プリセット・スライダー。中クリックでその要素だけを表示（同じフォルダのほかの要素をオフ）、右クリックで口パク・母音口パク・目パチ・スライダー化を設定できます");
+            "レイヤーの表示・プリセット・スライダー。中クリックでその要素だけを表示（同じフォルダのほかの要素をオフ）、Ctrl・Shift・右ボタンのどれかを押しながらホイールで同じフォルダの表示中の要素を上下にずらす、右クリックで口パク・母音口パク・目パチ・スライダー化を設定できます");
         layerRow.Children.Add(layerLabelHost);
         Grid.SetColumn(_tabs, 1);
         layerRow.Children.Add(_tabs);
@@ -136,6 +135,8 @@ internal sealed class LayerTreeEditor : UserControl, IPropertyEditorControl
         _tree.PreviewMouseWheel += (_, _) => _preview.Hide();
         _tree.PreviewMouseDown += (_, _) => _preview.Hide();
         _tree.PreviewMouseDown += OnTreeMiddleDown; // 中クリックで「それ1つだけ」（v0.1.8）
+        _tree.PreviewMouseWheel += OnTreeShiftWheel;
+        _tree.PreviewMouseRightButtonDown += (_, _) => _rightWheelUsed = false;
         _tabs.SelectionChanged += (_, e) => { if (ReferenceEquals(e.OriginalSource, _tabs)) _preview.Hide(); };
 
         // v1.4.5: 右に 5px 空ける（レイヤーの四角とプリセットのボタンの右端をそろえる）
@@ -431,6 +432,33 @@ internal sealed class LayerTreeEditor : UserControl, IPropertyEditorControl
             if (next == null) return; // すでにそれ1つだけ
             FastPsdLog.Info($"中クリックで「{vm.Layer.Key}」だけにする");
             Commit(next);
+        });
+    }
+
+    /// <summary>右ボタン＋ホイールを使ったか（ボタンを離したときに右クリックメニューを出さない）</summary>
+    bool _rightWheelUsed;
+
+    /// <summary>Ctrl・Shift・右ボタンのどれか＋ホイール：同じフォルダの表示中の要素を、まとめて1つ上・下にずらす（YMM4 標準の PSD 立ち絵と同じ操作）</summary>
+    void OnTreeShiftWheel(object sender, System.Windows.Input.MouseWheelEventArgs e)
+    {
+        bool right = e.RightButton == System.Windows.Input.MouseButtonState.Pressed;
+        var shiftKeys = System.Windows.Input.ModifierKeys.Control | System.Windows.Input.ModifierKeys.Shift;
+        if (e.Delta == 0 || (!right && (System.Windows.Input.Keyboard.Modifiers & shiftKeys) == 0)) return;
+        var vm = FindNode(e.OriginalSource as DependencyObject);
+        if (vm == null || _entry == null || _owner == null) return;
+        e.Handled = true;
+        if (right) _rightWheelUsed = true;
+        Safe("表示中の要素をずらす", () =>
+        {
+            var flipped = FlipCounterparts;
+            if (flipped.Contains(vm.Layer.Index) || HasFlipAncestor(vm.Layer, flipped)) return; // 反転用は操作できない
+            var set = CurrentSet;
+            var overrides = _owner.GetOverrides();
+            var rules = Rules;
+            var viewSet = set == null ? null : new SettingSet { SliderGroups = set.SliderGroups };
+            var state = StateResolver.Resolve(new StateInput { Psd = _entry.Psd, Rules = rules, Settings = viewSet, Overrides = [overrides] });
+            var next = OverridesEditor.Shift(overrides, _entry.Psd, vm.Layer, e.Delta > 0, rules, set?.SliderGroups ?? [], flipped, state.Visible);
+            if (next != null) Commit(next);
         });
     }
 
@@ -859,6 +887,7 @@ internal sealed class LayerTreeEditor : UserControl, IPropertyEditorControl
     /// スライダー化したフォルダ1つ分の行（v1.2.0 で作り直し）。
     /// 広いとき：チェック・フォルダ名・スライダー・番号・差分のプルダウンを1行。
     /// 狭いとき：1行目にチェック・フォルダ名・プルダウン、2行目にスライダー・番号。
+    /// さらに狭く、フォルダ名の右にプルダウンが入らないとき：プルダウンも次の行に回して3行。
     /// </summary>
     sealed class SliderRow : Grid
     {
@@ -885,6 +914,10 @@ internal sealed class LayerTreeEditor : UserControl, IPropertyEditorControl
         /// <summary>1行に並べるときの最小の幅（これより狭いと2行にする）</summary>
         const double WideMinWidth = 520;
         const double ChoiceWidth = 180;
+        /// <summary>フォルダ名と同じ行に置くときの、プルダウンの最小の幅（余白を含む）</summary>
+        const double ChoiceMinWidth = 80;
+
+        enum RowLayout { Wide, Narrow, ExtraNarrow }
 
         public SliderRow(string groupKey, string name)
         {
@@ -895,6 +928,7 @@ internal sealed class LayerTreeEditor : UserControl, IPropertyEditorControl
             ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });  // 2 スライダー
             ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });                       // 3 番号
             ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });                       // 4 プルダウン
+            RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
@@ -914,7 +948,7 @@ internal sealed class LayerTreeEditor : UserControl, IPropertyEditorControl
             _indexBox = new TextBox
             {
                 Width = 36, VerticalAlignment = VerticalAlignment.Center, HorizontalContentAlignment = HorizontalAlignment.Right,
-                Margin = new Thickness(6, 0, 0, 0), ToolTip = "番号（上から 0, 1, 2…）を入れて Enter で切り替えます",
+                Margin = new Thickness(6, 0, 0, 0), ToolTip = "番号（上から 0, 1, 2…）を入れて Enter で切り替えます。クリックしてからホイールか上下キーでも増減できます",
             };
             _indexBox.TextChanged += (_, _) =>
             {
@@ -928,6 +962,19 @@ internal sealed class LayerTreeEditor : UserControl, IPropertyEditorControl
                 else if (e.Key == System.Windows.Input.Key.Escape) { _typing = false; ShowIndex(); e.Handled = true; }
             };
             _indexBox.LostKeyboardFocus += (_, _) => CommitIndexBox();
+            // YMM4 標準の数値欄と同じ増減の操作。ホイールは、入力中か修飾キーを押しているときだけ働く（それ以外は設定欄のスクロール）
+            _indexBox.PreviewMouseWheel += (_, e) =>
+            {
+                if (e.Delta == 0 || (!_indexBox.IsFocused && System.Windows.Input.Keyboard.Modifiers == System.Windows.Input.ModifierKeys.None)) return;
+                StepIndex(Math.Sign(e.Delta));
+                e.Handled = true;
+            };
+            _indexBox.PreviewKeyDown += (_, e) =>
+            {
+                if (e.Key is not (System.Windows.Input.Key.Up or System.Windows.Input.Key.Down)) return;
+                StepIndex(e.Key == System.Windows.Input.Key.Up ? 1 : -1);
+                e.Handled = true;
+            };
             Children.Add(_indexBox);
             // 差分のプルダウン（v1.2.0）。左から お気に入りの星・サムネイル・名前。お気に入りは一覧の上に並ぶ。
             _choiceBox = new ComboBox
@@ -958,34 +1005,44 @@ internal sealed class LayerTreeEditor : UserControl, IPropertyEditorControl
             };
             Children.Add(_choiceBox);
 
-            SizeChanged += (_, _) => ApplyLayout(ActualWidth >= WideMinWidth);
-            ApplyLayout(true);
+            SizeChanged += (_, _) => ApplyLayout(
+                ActualWidth >= WideMinWidth ? RowLayout.Wide
+                : ActualWidth - _visible.DesiredSize.Width - _title.DesiredSize.Width >= ChoiceMinWidth ? RowLayout.Narrow
+                : RowLayout.ExtraNarrow);
+            ApplyLayout(RowLayout.Wide);
         }
 
         public void SetItemStyle(Style style) => _choiceBox.ItemContainerStyle = style;
 
-        bool? _wide;
+        RowLayout? _layout;
 
-        void ApplyLayout(bool wide)
+        void ApplyLayout(RowLayout layout)
         {
-            if (_wide == wide) return;
-            _wide = wide;
+            if (_layout == layout) return;
+            _layout = layout;
+            bool wide = layout == RowLayout.Wide;
             if (wide)
             {
                 Place(_slider, 0, 2, 1);
                 Place(_indexBox, 0, 3, 1);
                 Place(_choiceBox, 0, 4, 1);
                 _choiceBox.Width = ChoiceWidth;
+                _choiceBox.Margin = new Thickness(6, 0, 0, 0);
                 _slider.Margin = new Thickness(0);
             }
             else
             {
-                Place(_choiceBox, 0, 2, 3);
+                bool extra = layout == RowLayout.ExtraNarrow;
+                if (extra) Place(_choiceBox, 1, 0, 5);
+                else Place(_choiceBox, 0, 2, 3);
                 _choiceBox.Width = double.NaN;
-                Place(_slider, 1, 0, 3);
-                Place(_indexBox, 1, 3, 2);
+                _choiceBox.Margin = extra ? new Thickness(0, 4, 0, 0) : new Thickness(6, 0, 0, 0);
+                int last = extra ? 2 : 1;
+                Place(_slider, last, 0, 3);
+                Place(_indexBox, last, 3, 2);
                 _indexBox.HorizontalAlignment = HorizontalAlignment.Left;
                 _slider.Margin = new Thickness(0, 4, 0, 0);
+                _slider.MinWidth = extra ? 0 : 60; // 番号の欄と重ならないようにする
             }
             _indexBox.Margin = new Thickness(6, wide ? 0 : 4, 0, 0);
         }
@@ -1022,6 +1079,19 @@ internal sealed class LayerTreeEditor : UserControl, IPropertyEditorControl
             }
             _typing = false;
             n = Math.Clamp(n, 0, _max);
+            ShowIndex(n);
+            if (n != _current) ValueCommitted?.Invoke(n);
+        }
+
+        /// <summary>番号を1つ増減して反映する（Shift を押している間は10ずつ）。direction は 1 か -1</summary>
+        void StepIndex(int direction)
+        {
+            // 入力中でまだ反映していない番号があれば、そこから増減する
+            int from = _typing && int.TryParse(Normalize(_indexBox.Text), System.Globalization.NumberStyles.AllowLeadingSign, System.Globalization.CultureInfo.InvariantCulture, out var typed)
+                ? Math.Clamp(typed, 0, _max) : _current;
+            int step = System.Windows.Input.Keyboard.Modifiers.HasFlag(System.Windows.Input.ModifierKeys.Shift) ? 10 : 1;
+            int n = Math.Clamp(from + step * direction, 0, _max);
+            _typing = false;
             ShowIndex(n);
             if (n != _current) ValueCommitted?.Invoke(n);
         }
@@ -1143,6 +1213,7 @@ internal sealed class LayerTreeEditor : UserControl, IPropertyEditorControl
     {
         var menu = _tree.ContextMenu!;
         menu.Items.Clear();
+        if (_rightWheelUsed && e.CursorLeft >= 0) { _rightWheelUsed = false; e.Handled = true; return; }
         var vm = FindNode(e.OriginalSource as DependencyObject);
         if (vm == null || _cp == null || _entry == null) { e.Handled = true; return; }
         var layer = vm.Layer;

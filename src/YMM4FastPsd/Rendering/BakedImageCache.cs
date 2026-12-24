@@ -17,6 +17,7 @@ internal sealed class BakedImage
 /// 焼き付けた合成結果の置き場所（描画デバイスごとに1つ）。
 /// 同じPSD・同じ表示状態の立ち絵は1枚を共有する。口パク・目パチで行き来する状態（開いた口・閉じた口など）も残るので、2回目以降の切り替えは合成なしで済む。
 /// 使われなくなった画像もすぐには捨てず、上限まで残す（アイテムが現れ直したときや、差分を戻したときに使い回す）。
+/// デバイスが破棄されたときは、すぐに捨てる。
 /// </summary>
 internal sealed class BakedImageCache
 {
@@ -34,6 +35,7 @@ internal sealed class BakedImageCache
     readonly Dictionary<Key, BakedImage> _items = new();
     long _idleBytes;
     int _users;
+    bool _deviceDisposed;
     long _useCounter;
 
     BakedImageCache(IntPtr device) { _device = device; }
@@ -46,6 +48,9 @@ internal sealed class BakedImageCache
             {
                 c = new BakedImageCache(device.NativePointer);
                 Registry[device.NativePointer] = c;
+                // YMM4 は、プレイヤーや動画出力の終了時に描画デバイスを破棄する。画像を残しても使えないので、待たずに捨てる
+                var created = c;
+                device.Disposing += (_, _) => created.OnDeviceDisposing();
             }
             lock (c._lock) c._users++;
             return c;
@@ -54,25 +59,45 @@ internal sealed class BakedImageCache
 
     public void Detach()
     {
+        bool releaseNow;
         lock (_lock)
         {
             _users--;
             if (_users > 0) return;
+            releaseNow = _deviceDisposed;
         }
-        _ = Task.Delay(IdleReleaseMilliseconds).ContinueWith(_ =>
+        if (releaseNow) ReleaseAll();
+        else _ = Task.Delay(IdleReleaseMilliseconds).ContinueWith(_ => ReleaseAll());
+    }
+
+    /// <summary>使う描画クラスがなければ、画像をすべて捨てる</summary>
+    void ReleaseAll()
+    {
+        lock (RegistryLock)
         {
-            lock (RegistryLock)
+            lock (_lock)
             {
-                lock (_lock)
-                {
-                    if (_users > 0) return;
-                    foreach (var it in _items.Values) it.Bitmap.Dispose();
-                    _items.Clear();
-                    _idleBytes = 0;
-                }
-                if (Registry.TryGetValue(_device, out var cur) && cur == this) Registry.Remove(_device);
+                if (_users > 0) return;
+                foreach (var it in _items.Values) it.Bitmap.Dispose();
+                _items.Clear();
+                _idleBytes = 0;
             }
-        });
+            if (Registry.TryGetValue(_device, out var cur) && cur == this) Registry.Remove(_device);
+        }
+    }
+
+    /// <summary>描画デバイスが破棄されるときに、使用中でない画像を捨てる。使用中の画像は、最後の描画クラスの Detach で捨てる</summary>
+    void OnDeviceDisposing()
+    {
+        lock (RegistryLock)
+        {
+            if (Registry.TryGetValue(_device, out var cur) && cur == this) Registry.Remove(_device);
+            lock (_lock)
+            {
+                _deviceDisposed = true;
+                foreach (var (key, it) in _items.Where(kv => kv.Value.Refs == 0).ToList()) Remove(key, it);
+            }
+        }
     }
 
     /// <summary>
